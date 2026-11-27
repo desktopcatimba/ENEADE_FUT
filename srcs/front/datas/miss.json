@@ -1,0 +1,18 @@
+# Shared environment for local development and Docker Compose
+NODE_ENV=development
+PORT=3000
+
+# PostgreSQL (Docker service values)
+POSTGRES_DB=eneade_fut
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=postgres
+POSTGRES_PORT=5433
+
+# Prisma / backend
+DATABASE_URL=postgresql://postgres:postgres@db:5432/eneade_fut?schema=public
+JWT_SECRET=eneade-fut-dev-secret-1234567890
+INITIAL_POINTS=50
+
+# Optional external API integration
+# Replace with a real key if you want /football routes to work
+API_FOOTBALL_KEY=
