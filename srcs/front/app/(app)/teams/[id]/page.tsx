@@ -11,10 +11,12 @@ type TeamDetailPayload = {
   team: Team;
   players: Array<{
     id: string;
+    playerUrlId?: string | number | null;
     displayName?: string | null;
     position: string;
     overall: number;
     basePlayer: {
+      id?: string | number;
       shortName: string;
       longName: string;
       age: number | null;
@@ -79,14 +81,18 @@ export default function TeamDetailPage() {
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
             {players.map((player) => (
-              <div key={player.id} className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-950">
+              <Link
+                key={player.id}
+                href={`/players/${player.playerUrlId ?? player.basePlayer.id ?? player.id}`}
+                className="block rounded-xl border border-slate-200 bg-white p-3 transition hover:border-turf hover:bg-turf/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-turf dark:border-slate-700 dark:bg-slate-950"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <p className="font-display text-3xl font-bold text-turf-dark">{player.overall}</p>
                   <span className="rounded-full bg-slate-100 px-2 py-1 text-xs font-semibold uppercase tracking-[0.18em] text-slate-500 dark:bg-slate-800">{player.position}</span>
                 </div>
                 <h3 className="mt-3 text-lg font-bold text-slate-800 dark:text-slate-100">{player.displayName ?? player.basePlayer.shortName}</h3>
                 <p className="text-sm text-slate-500">{player.basePlayer.clubName ?? "Clube"} · {player.basePlayer.age ?? "-"} anos</p>
-              </div>
+              </Link>
             ))}
           </div>
         )}

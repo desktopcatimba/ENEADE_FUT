@@ -8,11 +8,12 @@ import { HttpError, parse } from "../lib/http";
 import { getBalance } from "../lib/points";
 import { env } from "../env";
 import { requireAuth } from "../middleware/auth";
+import { calculateFaceStats, calculateUpdatedOverall } from "../../lib/playerOverall";
 
 export const teamsRouter = Router();
 
 const FORMATIONS = ["4-3-3", "4-4-2", "4-2-3-1", "3-5-2", "3-4-3", "5-3-2", "4-1-4-1", "4-5-1"] as const;
-const teamCatalogPath = path.resolve(__dirname, "../../datas/male_teams.json");
+const teamCatalogPath = path.resolve(process.cwd(), "datas/male_teams.json");
 const RANDOM_NAMES = [
   "Edvaldo Catimba",
   "Juelson Soxi",
@@ -49,6 +50,9 @@ const ATTR_KEYS = [
   "defendingMarkingAwareness", "defendingStandingTackle", "defendingSlidingTackle",
   "goalkeepingDiving", "goalkeepingHandling", "goalkeepingKicking", "goalkeepingPositioning", "goalkeepingReflexes",
 ];
+const EDITABLE_PLAYER_POSITIONS = [
+  "GK", "CB", "LB", "RB", "LWB", "RWB", "CDM", "CM", "CAM", "LM", "RM", "LW", "RW", "CF", "ST", "LF", "RF", "AM",
+] as const;
 const ROLE_POSITIONS = [
   ...Array(6).fill("ATTACK"), ...Array(6).fill("MIDFIELD"), ...Array(8).fill("DEFENCE"), ...Array(2).fill("GOALKEEPER"),
 ];
@@ -188,12 +192,44 @@ async function getUserTeamWithPlayers(userId: string) {
       include: { players: { where: { status: "ACTIVE" }, include: { basePlayer: true, customPlayer: true } } },
     })
     : null;
-  const team = selectedTeam ?? await prisma.team.findFirst({
+  const selectedOrOwnedTeam = selectedTeam ?? await prisma.team.findFirst({
     where: { userId },
     orderBy: { createdAt: "desc" },
     include: { players: { where: { status: "ACTIVE" }, include: { basePlayer: true, customPlayer: true } } },
   });
-  if (!team) return null;
+  if (!selectedOrOwnedTeam) return null;
+
+  let team = selectedOrOwnedTeam;
+  if (!selectedOrOwnedTeam.userId && selectedOrOwnedTeam.catalogTeamId) {
+    const catalogTeamId = selectedOrOwnedTeam.catalogTeamId;
+    const catalogTeam = readCatalogTeams().find((entry) => entry.team_id === catalogTeamId);
+    if (!catalogTeam) throw new HttpError(404, "Equipa não encontrada no catálogo");
+
+    const ownedTeam = await prisma.$transaction(async (tx) => {
+      let ownedTeam = await tx.team.findFirst({
+        where: { userId, catalogTeamId },
+      });
+      if (!ownedTeam) {
+        ownedTeam = await tx.team.create({
+          data: {
+            name: catalogTeam.team_name,
+            formation: selectedOrOwnedTeam.formation,
+            catalogTeamId,
+            userId,
+          },
+        });
+      }
+
+      await ensureCatalogTeamPlayers(tx, ownedTeam.id, catalogTeam.team_id);
+      await tx.user.update({ where: { id: userId }, data: { selectedTeamId: ownedTeam.id } });
+      return tx.team.findUnique({
+        where: { id: ownedTeam.id },
+        include: { players: { where: { status: "ACTIVE" }, include: { basePlayer: true, customPlayer: true } } },
+      });
+    });
+    if (!ownedTeam) throw new HttpError(500, "Não foi possível preparar a tua equipa.");
+    team = ownedTeam;
+  }
 
   if (team.userId && !team.catalogTeamId && team.players.length === 0) {
     await prisma.$transaction((tx) => ensureTeamPlayers(tx, team.id, team.name));
@@ -225,6 +261,9 @@ async function getUserTeamWithPlayers(userId: string) {
 type CatalogTeam = {
   team_id: number;
   team_name: string;
+  fifa_version?: number;
+  fifa_update?: number;
+  update_as_of?: string;
   league_name?: string;
   nationality_name?: string;
   overall?: number;
@@ -242,6 +281,19 @@ const createSchema = z.object({
 });
 const updateSchema = createSchema.partial();
 const selectSchema = z.object({ teamId: z.string().min(1) });
+const teamListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(24).default(12),
+  q: z.string().trim().optional(),
+  minOverall: z.coerce.number().int().min(1).max(99).optional(),
+  maxOverall: z.coerce.number().int().min(1).max(99).optional(),
+  league: z.string().trim().optional(),
+  nationality: z.string().trim().optional(),
+  order: z.enum(["asc", "desc"]).default("desc"),
+}).refine(
+  (filters) => filters.minOverall === undefined || filters.maxOverall === undefined || filters.minOverall <= filters.maxOverall,
+  { path: ["maxOverall"], message: "O overall máximo deve ser igual ou superior ao mínimo" },
+);
 const customPlayerSchema = z.object({
   shortName: z.string().trim().min(2).max(40),
   longName: z.string().trim().min(2).max(80).optional(),
@@ -268,7 +320,24 @@ async function getOwnedTeam(userId: string) {
 }
 
 function readCatalogTeams(): CatalogTeam[] {
-  return JSON.parse(fs.readFileSync(teamCatalogPath, "utf8")) as CatalogTeam[];
+  const catalog = JSON.parse(fs.readFileSync(teamCatalogPath, "utf8")) as CatalogTeam[];
+  const latestById = new Map<number, CatalogTeam>();
+
+  for (const team of catalog) {
+    const current = latestById.get(team.team_id);
+    if (
+      !current ||
+      (team.fifa_version ?? 0) > (current.fifa_version ?? 0) ||
+      (
+        team.fifa_version === current.fifa_version &&
+        (team.fifa_update ?? 0) > (current.fifa_update ?? 0)
+      )
+    ) {
+      latestById.set(team.team_id, team);
+    }
+  }
+
+  return [...latestById.values()].sort((a, b) => a.team_name.localeCompare(b.team_name));
 }
 
 function normalizeCatalogTeam(team: CatalogTeam) {
@@ -291,27 +360,29 @@ function normalizeCatalogTeam(team: CatalogTeam) {
 teamsRouter.use(requireAuth);
 
 teamsRouter.get("/", async (req, res) => {
-  const page = Number(req.query.page ?? 1);
-  const limit = Number(req.query.limit ?? 12);
-  const q = String(req.query.q ?? "").trim();
-
+  const filters = parse(teamListQuerySchema, req.query);
   const allTeams = readCatalogTeams().map(normalizeCatalogTeam);
-  const filtered = q
-    ? allTeams.filter((team) => `${team.name} ${team.league ?? ""}`.toLowerCase().includes(q.toLowerCase()))
-    : allTeams;
-
+  const q = filters.q?.toLocaleLowerCase();
+  const filtered = allTeams
+    .filter((team) => !q || `${team.name} ${team.league ?? ""} ${team.nationality ?? ""}`.toLocaleLowerCase().includes(q))
+    .filter((team) => !filters.league || team.league === filters.league)
+    .filter((team) => !filters.nationality || team.nationality === filters.nationality)
+    .filter((team) => filters.minOverall === undefined || (team.overall ?? 0) >= filters.minOverall)
+    .filter((team) => filters.maxOverall === undefined || (team.overall ?? 0) <= filters.maxOverall)
+    .sort((a, b) => filters.order === "asc" ? (a.overall ?? 0) - (b.overall ?? 0) || a.name.localeCompare(b.name) : (b.overall ?? 0) - (a.overall ?? 0) || a.name.localeCompare(b.name));
   const total = filtered.length;
-  const safePage = Number.isFinite(page) && page > 0 ? page : 1;
-  const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(limit, 24) : 12;
-  const pages = Math.max(1, Math.ceil(total / safeLimit));
-  const start = (safePage - 1) * safeLimit;
+  const pages = Math.max(1, Math.ceil(total / filters.limit));
+  const start = (filters.page - 1) * filters.limit;
+  const leagues = [...new Set(allTeams.map((team) => team.league).filter((value): value is string => Boolean(value)))].sort((a, b) => a.localeCompare(b));
+  const countries = [...new Set(allTeams.map((team) => team.nationality).filter((value): value is string => Boolean(value)))].sort((a, b) => a.localeCompare(b));
 
   res.json({
-    page: safePage,
+    page: filters.page,
     pages,
     total,
-    limit: safeLimit,
-    teams: filtered.slice(start, start + safeLimit),
+    limit: filters.limit,
+    teams: filtered.slice(start, start + filters.limit),
+    filters: { leagues, countries },
   });
 });
 
@@ -341,6 +412,33 @@ teamsRouter.get("/me/ledger", async (req, res) => {
   res.json({ balance: await getBalance(team.id), entries });
 });
 
+teamsRouter.patch("/me/points", async (req, res) => {
+  const { balance: requestedBalance } = parse(
+    z.object({ balance: z.coerce.number().int().min(0).max(2_000_000_000) }),
+    req.body,
+  );
+  const team = await getOwnedTeam(req.user!.id);
+  if (!team) throw new HttpError(404, "Cria uma equipa própria antes de editar os pontos.");
+
+  const result = await prisma.$transaction(async (tx) => {
+    const balance = await getBalance(team.id, tx);
+    const adjustment = requestedBalance - balance;
+    if (adjustment !== 0) {
+      await tx.pointsLedger.create({
+        data: {
+          teamId: team.id,
+          type: "ADJUSTMENT",
+          amount: adjustment,
+          description: `Ajuste de saldo para ${requestedBalance} pontos`,
+        },
+      });
+    }
+    return { balance: requestedBalance, adjustment };
+  });
+
+  res.json(result);
+});
+
 teamsRouter.get("/me/players", async (req, res) => {
   const team = await getUserTeamWithPlayers(req.user!.id);
 
@@ -355,7 +453,7 @@ teamsRouter.get("/me/players", async (req, res) => {
         ...player,
         displayName: player.displayName ?? profile.shortName,
         isCustomPlayer: Boolean(player.customPlayerId),
-        canEdit: team.userId === req.user!.id && Boolean(player.customPlayerId),
+        canEdit: team.userId === req.user!.id,
         profile,
         basePlayer: {
           id: profile.id,
@@ -381,6 +479,7 @@ teamsRouter.get("/me/players", async (req, res) => {
 teamsRouter.patch("/me/players/:id", async (req, res) => {
   const id = req.params.id;
   const playerSchema = z.object({
+    position: z.enum(EDITABLE_PLAYER_POSITIONS).optional(),
     attrs: z.record(z.string(), z.coerce.number().int().min(0).max(99)).refine(
       (attrs) => Object.keys(attrs).length > 0,
       "Indica pelo menos um atributo.",
@@ -393,27 +492,61 @@ teamsRouter.patch("/me/players/:id", async (req, res) => {
 
   const player = await prisma.teamPlayer.findFirst({
     where: { id, teamId: team.id, status: "ACTIVE" },
+    include: { customPlayer: { select: { positions: true, positionRatings: true } } },
   });
   if (!player) throw new HttpError(404, "Jogador não encontrado no teu plantel");
 
-  const attrs = { ...(player.attrs as Record<string, number | null>), ...data.attrs };
-  const overall = calculateOverall(attrs);
+  const normalizeAttributeKey = (key: string) => key.toLocaleLowerCase().replace(/[^a-z0-9]/g, "");
+  const normalizeAttrs = (source: Record<string, number | null>) => {
+    const normalized: Record<string, number | null> = {};
+    for (const [key, value] of Object.entries(source)) {
+      const normalizedKey = normalizeAttributeKey(key);
+      const canonicalKey = ATTR_KEYS.find((knownKey) => normalizeAttributeKey(knownKey) === normalizedKey) ?? key;
+      normalized[canonicalKey] = value;
+    }
+    return normalized;
+  };
+  const currentAttrs = normalizeAttrs(player.attrs as Record<string, number | null>);
+  const updatedAttrs = normalizeAttrs(data.attrs);
+  const attrs: Record<string, number | null> = { ...currentAttrs, ...updatedAttrs };
+  const position = data.position ?? player.position;
+  const overall = calculateUpdatedOverall(
+    player.overall,
+    currentAttrs,
+    updatedAttrs as Record<string, number>,
+    player.position,
+    position,
+  );
 
   const updated = await prisma.$transaction(async (tx) => {
     const rosterPlayer = await tx.teamPlayer.update({
       where: { id: player.id },
       data: {
         overall,
+        position,
         attrs: attrs as Prisma.InputJsonValue,
+        faceStats: calculateFaceStats(attrs) as Prisma.InputJsonValue,
       },
     });
     if (player.customPlayerId) {
-      await tx.customPlayer.update({ where: { id: player.customPlayerId }, data: { overall, attrs: attrs as Prisma.InputJsonValue } });
+      await tx.customPlayer.update({
+        where: { id: player.customPlayerId },
+        data: {
+          overall,
+          positions: { set: [...new Set([...(player.customPlayer?.positions ?? []), position])] },
+          attrs: attrs as Prisma.InputJsonValue,
+          faceStats: calculateFaceStats(attrs) as Prisma.InputJsonValue,
+          positionRatings: {
+            ...(player.customPlayer?.positionRatings as Record<string, number | null> ?? {}),
+            [position.toLocaleLowerCase()]: overall,
+          } as Prisma.InputJsonValue,
+        },
+      });
     }
     return rosterPlayer;
   });
 
-  res.json({ player: updated, overall });
+  res.json({ player: updated, overall: updated.overall });
 });
 
 teamsRouter.post("/me/players", async (req, res) => {
@@ -468,14 +601,16 @@ teamsRouter.post("/select", async (req, res) => {
   if (!catalogTeam) throw new HttpError(404, "Equipa não encontrada no catálogo");
 
   const team = await prisma.$transaction(async (tx) => {
-    let target = await tx.team.findFirst({ where: { catalogTeamId: catalogTeam.team_id, userId: null } });
+    let target = await tx.team.findFirst({
+      where: { catalogTeamId: catalogTeam.team_id, userId: req.user!.id },
+    });
     if (!target) {
       target = await tx.team.create({
         data: {
           name: catalogTeam.team_name,
           formation: "4-3-3",
           catalogTeamId: catalogTeam.team_id,
-          userId: null,
+          userId: req.user!.id,
         },
       });
     }

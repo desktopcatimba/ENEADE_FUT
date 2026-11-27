@@ -13,10 +13,17 @@ export default function RegisterPage() {
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const f = Object.fromEntries(new FormData(e.currentTarget));
+    const formData = new FormData(e.currentTarget);
+    const payload = {
+      name: String(formData.get("name") ?? ""),
+      email: String(formData.get("email") ?? ""),
+      password: String(formData.get("password") ?? ""),
+      birthDate: String(formData.get("birthDate") ?? ""),
+      phone: String(formData.get("phone") ?? ""),
+    };
     setBusy(true);
     try {
-      await api("/auth/register", { method: "POST", body: JSON.stringify(f) });
+      await api("/auth/register", { method: "POST", body: JSON.stringify(payload) });
       await refresh();
       toast.success("Conta criada com sucesso.");
       router.push("/dashboard");

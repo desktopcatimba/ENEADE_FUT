@@ -7,7 +7,7 @@ import { requireAuth } from "../middleware/auth";
 export const coachesRouter = Router();
 coachesRouter.use(requireAuth);
 
-const coachesPath = path.resolve(__dirname, "../../datas/male_coaches.json");
+const coachesPath = path.resolve(process.cwd(), "datas/male_coaches.json");
 
 type CoachEntry = {
   coach_id: number;

@@ -7,14 +7,24 @@ import { useAuth } from "@/components/AuthProvider";
 import { LoadingState } from "@/components/LoadingState";
 import { api, errorText } from "@/lib/api";
 import { useFetch } from "@/lib/useFetch";
-import type { Team, TeamListPage } from "@/lib/types";
+import type { TeamListPage } from "@/lib/types";
 
 export default function TeamsPage() {
   const [q, setQ] = useState("");
+  const [minOverall, setMinOverall] = useState("");
+  const [maxOverall, setMaxOverall] = useState("");
+  const [league, setLeague] = useState("");
+  const [nationality, setNationality] = useState("");
+  const [order, setOrder] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState<string | null>(null);
   const { refresh } = useAuth();
-  const { data, loading } = useFetch<TeamListPage>(`/teams?page=${page}&limit=12&q=${encodeURIComponent(q)}`);
+  const params = new URLSearchParams({ page: String(page), limit: "12", q, order });
+  if (minOverall) params.set("minOverall", minOverall);
+  if (maxOverall) params.set("maxOverall", maxOverall);
+  if (league) params.set("league", league);
+  if (nationality) params.set("nationality", nationality);
+  const { data, loading } = useFetch<TeamListPage>(`/teams?${params}`);
 
   const totalPages = useMemo(() => Math.max(1, data?.pages ?? 1), [data?.pages]);
 
@@ -38,6 +48,11 @@ export default function TeamsPage() {
     setPage(1);
   }
 
+  function updateFilter<T,>(setValue: (value: T) => void, value: T) {
+    setValue(value);
+    setPage(1);
+  }
+
   return (
     <div className="grid gap-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -45,13 +60,46 @@ export default function TeamsPage() {
           <p className="text-sm uppercase tracking-[0.18em] text-slate-500">Equipas</p>
           <h1 className="font-display text-4xl font-bold text-turf-dark">Catálogo</h1>
         </div>
+      </div>
+
+      <section className="grid gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4 sm:grid-cols-2 lg:grid-cols-3 dark:border-slate-700 dark:bg-slate-900">
         <input
           value={q}
           onChange={(e) => handleSearch(e.target.value)}
           placeholder="Pesquisar equipa"
-          className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+          aria-label="Pesquisar equipa"
+          className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
         />
-      </div>
+        <label className="grid gap-1 text-sm text-slate-600 dark:text-slate-300">
+          Overall mínimo
+          <input type="number" min="1" max="99" placeholder="70" value={minOverall} onChange={(e) => updateFilter(setMinOverall, e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+        </label>
+        <label className="grid gap-1 text-sm text-slate-600 dark:text-slate-300">
+          Overall máximo
+          <input type="number" min="1" max="99" placeholder="90" value={maxOverall} onChange={(e) => updateFilter(setMaxOverall, e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+        </label>
+        <label className="grid gap-1 text-sm text-slate-600 dark:text-slate-300">
+          Liga
+          <select value={league} onChange={(e) => updateFilter(setLeague, e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+            <option value="">Todas as ligas</option>
+            {(data?.filters.leagues ?? []).map((option) => <option key={option} value={option}>{option}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1 text-sm text-slate-600 dark:text-slate-300">
+          País
+          <select value={nationality} onChange={(e) => updateFilter(setNationality, e.target.value)} className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+            <option value="">Todos os países</option>
+            {(data?.filters.countries ?? []).map((option) => <option key={option} value={option}>{option}</option>)}
+          </select>
+        </label>
+        <label className="grid gap-1 text-sm text-slate-600 dark:text-slate-300">
+          Ordenar por overall
+          <select value={order} onChange={(e) => updateFilter(setOrder, e.target.value as "asc" | "desc")} className="rounded-xl border border-slate-300 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+            <option value="desc">Descendente</option>
+            <option value="asc">Ascendente</option>
+          </select>
+        </label>
+      </section>
 
       {loading && !data && <LoadingState label="A procurar equipas..." compact />}
 
@@ -59,7 +107,7 @@ export default function TeamsPage() {
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {teams.map((team) => (
-          <article key={`${team.id}-${team.name}`} className="flex min-h-[180px] flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900">
+          <article key={team.id} className="flex min-h-[180px] flex-col justify-between gap-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-900">
             <div>
               <div className="mb-3 flex items-center justify-between gap-3">
                 <span className="rounded-full bg-turf/10 px-2.5 py-1 text-xs font-semibold text-turf-dark">Overall {team.overall ?? "-"}</span>

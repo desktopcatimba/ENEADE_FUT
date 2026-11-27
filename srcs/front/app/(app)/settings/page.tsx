@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 
 const THEME_KEY = "eneade-theme";
 const LANG_KEY = "eneade-language";
@@ -8,26 +8,33 @@ const LANG_KEY = "eneade-language";
 type Theme = "light" | "dark";
 type Language = "pt" | "en";
 
+const SETTINGS_EVENT = "eneade-settings-change";
+
+function subscribeSettings(callback: () => void) {
+  window.addEventListener(SETTINGS_EVENT, callback);
+  window.addEventListener("storage", callback);
+  return () => {
+    window.removeEventListener(SETTINGS_EVENT, callback);
+    window.removeEventListener("storage", callback);
+  };
+}
+
+function saveSetting(key: string, value: string) {
+  localStorage.setItem(key, value);
+  window.dispatchEvent(new Event(SETTINGS_EVENT));
+}
+
 export default function SettingsPage() {
-  const [theme, setTheme] = useState<Theme>("light");
-  const [language, setLanguage] = useState<Language>("pt");
-
-  useEffect(() => {
-    const storedTheme = (localStorage.getItem(THEME_KEY) as Theme | null) ?? "light";
-    const storedLanguage = (localStorage.getItem(LANG_KEY) as Language | null) ?? "pt";
-    setTheme(storedTheme);
-    setLanguage(storedLanguage);
-  }, []);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
-    localStorage.setItem(THEME_KEY, theme);
-  }, [theme]);
-
-  useEffect(() => {
-    localStorage.setItem(LANG_KEY, language);
-  }, [language]);
+  const theme = useSyncExternalStore(
+    subscribeSettings,
+    () => localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light",
+    () => "light",
+  );
+  const language = useSyncExternalStore(
+    subscribeSettings,
+    () => localStorage.getItem(LANG_KEY) === "en" ? "en" : "pt",
+    () => "pt",
+  );
 
   return (
     <div className="grid gap-6">
@@ -44,7 +51,7 @@ export default function SettingsPage() {
               <button
                 key={option}
                 type="button"
-                onClick={() => setLanguage(option)}
+                onClick={() => saveSetting(LANG_KEY, option)}
                 className={`rounded-lg px-4 py-2 text-sm font-medium transition ${
                   language === option
                     ? "bg-turf text-white"
@@ -64,7 +71,10 @@ export default function SettingsPage() {
               <button
                 key={option}
                 type="button"
-                onClick={() => setTheme(option)}
+                onClick={() => {
+                  document.documentElement.classList.toggle("dark", option === "dark");
+                  saveSetting(THEME_KEY, option);
+                }}
                 className={`rounded-lg px-4 py-2 text-sm font-medium transition ${
                   theme === option
                     ? "bg-turf-dark text-white"

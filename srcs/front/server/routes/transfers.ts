@@ -8,12 +8,38 @@ import { requireAuth } from "../middleware/auth";
 
 export const transfersRouter = Router();
 transfersRouter.use(requireAuth);
+const auctionSettlementIntervalMs = 5_000;
+let auctionSettlementTimer: NodeJS.Timeout | null = null;
+let auctionSettlementRunning = false;
+const minimumRosterSize = 17;
 
-const buySchema = z.object({ basePlayerId: z.coerce.number().int().positive() });
+const buySchema = z.object({
+  basePlayerId: z.coerce.number().int().positive(),
+  persuade: z.coerce.boolean().default(false),
+});
 const sellSchema = z.object({ teamPlayerId: z.string().min(1) });
 const loanSchema = z.object({ basePlayerId: z.coerce.number().int().positive(), days: z.coerce.number().int().min(1).max(30).default(7) });
 const auctionSchema = z.object({ basePlayerId: z.coerce.number().int().positive(), minBid: z.coerce.number().int().positive().optional() });
 const bidSchema = z.object({ amount: z.coerce.number().int().positive() });
+const marketQuerySchema = z.object({
+  q: z.string().trim().optional(),
+  position: z.string().trim().toUpperCase().optional(),
+  minOverall: z.coerce.number().int().min(1).max(99).optional(),
+  maxOverall: z.coerce.number().int().min(1).max(99).optional(),
+  minAge: z.coerce.number().int().min(1).max(100).optional(),
+  maxAge: z.coerce.number().int().min(1).max(100).optional(),
+  fifaVersion: z.coerce.number().int().refine((value) => value === 23 || value === 24, "Use FIFA 23 ou FIFA 24").default(24),
+  sort: z.enum(["overall", "potential", "age", "name"]).default("overall"),
+  order: z.enum(["asc", "desc"]).default("desc"),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(24).default(12),
+}).refine(
+  (filters) => filters.minOverall === undefined || filters.maxOverall === undefined || filters.minOverall <= filters.maxOverall,
+  { path: ["maxOverall"], message: "O overall máximo deve ser igual ou superior ao mínimo" },
+).refine(
+  (filters) => filters.minAge === undefined || filters.maxAge === undefined || filters.minAge < filters.maxAge,
+  { path: ["maxAge"], message: "A idade limite superior deve ser maior que a inferior" },
+);
 
 async function ownedTeam(userId: string) {
   const selectedTeamId = (await prisma.user.findUnique({ where: { id: userId }, select: { selectedTeamId: true } }))?.selectedTeamId;
@@ -67,30 +93,47 @@ async function releaseExpiredLoans(teamId: string) {
 }
 
 transfersRouter.get("/market", async (req, res) => {
-  const q = String(req.query.q ?? "").trim();
-  const position = String(req.query.position ?? "").trim().toUpperCase();
-  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
-  const limit = Math.min(24, Math.max(1, Number(req.query.limit ?? 12) || 12));
+  await settleExpiredAuctions();
+  const filters = parse(marketQuerySchema, req.query);
   const where: Prisma.BasePlayerWhereInput = {
-    fifaVersion: 24,
+    fifaVersion: filters.fifaVersion,
     teamPlayers: { none: { status: "ACTIVE", team: { userId: { not: null } } } },
+    auctions: { none: { status: "OPEN" } },
   };
-  if (q) {
+  if (filters.q) {
     where.OR = [
-      { shortName: { contains: q, mode: "insensitive" } },
-      { longName: { contains: q, mode: "insensitive" } },
-      { clubName: { contains: q, mode: "insensitive" } },
+      { shortName: { contains: filters.q, mode: "insensitive" } },
+      { longName: { contains: filters.q, mode: "insensitive" } },
+      { clubName: { contains: filters.q, mode: "insensitive" } },
     ];
   }
-  if (position) where.positions = { has: position };
+  if (filters.position) where.positions = { has: filters.position };
+  if (filters.minOverall !== undefined || filters.maxOverall !== undefined) {
+    where.overall = { gte: filters.minOverall, lte: filters.maxOverall };
+  }
+  if (filters.minAge !== undefined || filters.maxAge !== undefined) {
+    where.age = { gt: filters.minAge, lt: filters.maxAge };
+  }
 
-  const [total, players, auctions, balance] = await Promise.all([
+  const selectedTeamId = (await prisma.user.findUnique({
+    where: { id: req.user!.id },
+    select: { selectedTeamId: true },
+  }))?.selectedTeamId;
+  const team = (selectedTeamId
+    ? await prisma.team.findFirst({ where: { id: selectedTeamId, userId: req.user!.id } })
+    : null) ?? await prisma.team.findFirst({
+    where: { userId: req.user!.id },
+    orderBy: { createdAt: "desc" },
+  });
+  const [total, players, auctions, balance, roster] = await Promise.all([
     prisma.basePlayer.count({ where }),
     prisma.basePlayer.findMany({
       where,
-      orderBy: [{ overall: "desc" }, { shortName: "asc" }],
-      skip: (page - 1) * limit,
-      take: limit,
+      orderBy: filters.sort === "name"
+        ? [{ shortName: filters.order }, { id: "asc" }]
+        : [{ [filters.sort]: filters.order }, { shortName: "asc" }],
+      skip: (filters.page - 1) * filters.limit,
+      take: filters.limit,
       select: {
         id: true,
         shortName: true,
@@ -103,7 +146,7 @@ transfersRouter.get("/market", async (req, res) => {
       },
     }),
     prisma.auction.findMany({
-      where: { status: "OPEN", endsAt: { gt: new Date() } },
+      where: { status: "OPEN" },
       include: {
         basePlayer: { select: { id: true, shortName: true, overall: true, positions: true, clubName: true } },
         bids: { select: { amount: true }, orderBy: { amount: "desc" }, take: 1 },
@@ -111,23 +154,26 @@ transfersRouter.get("/market", async (req, res) => {
       orderBy: { endsAt: "asc" },
       take: 30,
     }),
-    (async () => {
-      const team = await prisma.team.findFirst({ where: { userId: req.user!.id } });
-      return team ? getBalance(team.id) : 0;
-    })(),
+    team ? getBalance(team.id) : Promise.resolve(0),
+    team ? prisma.teamPlayer.findMany({ where: { teamId: team.id, status: "ACTIVE" }, select: { overall: true } }) : Promise.resolve([]),
   ]);
 
+  const teamAverage = roster.length
+    ? roster.reduce((sum, player) => sum + player.overall, 0) / roster.length
+    : null;
   const pricedPlayers = await Promise.all(players.map(async (player) => ({
     ...player,
     price: await priceFor(player.overall, "buy"),
+    interested: teamAverage === null || player.overall <= teamAverage + 8,
   })));
 
   res.json({
-    page,
-    pages: Math.max(1, Math.ceil(total / limit)),
+    page: filters.page,
+    pages: Math.max(1, Math.ceil(total / filters.limit)),
     total,
     balance,
     players: pricedPlayers,
+    teamAverage: teamAverage === null ? null : Math.round(teamAverage),
     auctions: auctions.map((auction) => ({
       id: auction.id,
       minBid: auction.minBid,
@@ -163,7 +209,12 @@ transfersRouter.get("/mine", async (req, res) => {
       price: await priceFor(player.overall, "sell"),
     };
   }));
-  res.json({ team, balance: await getBalance(team.id), players: mappedPlayers.filter((player) => player !== null) });
+  res.json({
+    team,
+    balance: await getBalance(team.id),
+    activePlayerCount: players.length,
+    players: mappedPlayers.filter((player) => player !== null),
+  });
 });
 
 transfersRouter.get("/history", async (req, res) => {
@@ -181,7 +232,7 @@ transfersRouter.get("/history", async (req, res) => {
 });
 
 transfersRouter.post("/buy", async (req, res) => {
-  const { basePlayerId } = parse(buySchema, req.body);
+  const { basePlayerId, persuade } = parse(buySchema, req.body);
   const team = await ownedTeam(req.user!.id);
 
   const result = await prisma.$transaction(async (tx) => {
@@ -191,10 +242,22 @@ transfersRouter.post("/buy", async (req, res) => {
       where: { basePlayerId, status: "ACTIVE", team: { userId: { not: null } } },
     });
     if (alreadyOwned) throw new HttpError(409, "Este jogador já pertence a uma equipa.");
+    const activeAuctions = await tx.auction.count({ where: { basePlayerId, status: "OPEN" } });
+    if (activeAuctions) throw new HttpError(409, "Este jogador está num leilão aberto.");
 
     const price = await priceFor(player.overall, "buy");
+    const roster = await tx.teamPlayer.findMany({ where: { teamId: team.id, status: "ACTIVE" }, select: { overall: true } });
+    const average = roster.length
+      ? roster.reduce((sum, rosterPlayer) => sum + rosterPlayer.overall, 0) / roster.length
+      : null;
+    const interested = average === null || player.overall <= average + 8;
+    if (!interested && !persuade) {
+      throw new HttpError(409, "O jogador não está interessado. Podes persuadi-lo por mais 5 pontos.");
+    }
+    const persuasionCost = interested ? 0 : 5;
+    const totalPrice = price + persuasionCost;
     const balance = await getBalance(team.id, tx);
-    if (balance < price) throw new HttpError(400, "Saldo insuficiente para contratar este jogador.");
+    if (balance < totalPrice) throw new HttpError(400, `Saldo insuficiente. São necessários ${totalPrice} pontos${persuasionCost ? " (inclui 5 pontos para persuadir)" : ""}.`);
 
     const teamPlayer = await tx.teamPlayer.create({
       data: {
@@ -209,8 +272,13 @@ transfersRouter.post("/buy", async (req, res) => {
     await tx.pointsLedger.create({
       data: { teamId: team.id, type: "BUY", amount: -price, description: `Contratação: ${player.shortName}` },
     });
+    if (persuasionCost) {
+      await tx.pointsLedger.create({
+        data: { teamId: team.id, type: "ADJUSTMENT", amount: -persuasionCost, description: `Persuasão de ${player.shortName}` },
+      });
+    }
     await tx.transferRecord.create({ data: { teamId: team.id, type: "BUY", playerName: player.shortName, amount: -price, description: "Compra" } });
-    return { player: teamPlayer, price, balance: balance - price };
+    return { player: teamPlayer, price, persuasionCost, totalPrice, balance: balance - totalPrice };
   });
 
   res.status(201).json(result);
@@ -221,12 +289,20 @@ transfersRouter.post("/sell", async (req, res) => {
   const team = await ownedTeam(req.user!.id);
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Team" WHERE "id" = ${team.id} FOR UPDATE`;
     const player = await tx.teamPlayer.findFirst({
       where: { id: teamPlayerId, teamId: team.id, status: "ACTIVE" },
       include: { basePlayer: true, customPlayer: true },
     });
     if (!player) throw new HttpError(404, "Jogador ativo não encontrado no teu plantel.");
     if (player.isLoan) throw new HttpError(400, "Um jogador emprestado não pode ser vendido.");
+    const activePlayerCount = await tx.teamPlayer.count({
+      where: { teamId: team.id, status: "ACTIVE" },
+    });
+    if (activePlayerCount <= minimumRosterSize) {
+      throw new HttpError(400, `A tua equipa tem de manter pelo menos ${minimumRosterSize} jogadores. Contrata outro jogador antes de vender.`);
+    }
+
     const price = await priceFor(player.overall, "sell");
     await tx.teamPlayer.update({ where: { id: player.id }, data: { status: "SOLD" } });
     const playerName = player.displayName ?? player.customPlayer?.shortName ?? player.basePlayer?.shortName ?? "Jogador";
@@ -284,10 +360,12 @@ transfersRouter.post("/auctions", async (req, res) => {
       where: { basePlayerId, status: "ACTIVE", team: { userId: { not: null } } },
     });
     if (alreadyOwned) throw new HttpError(409, "Não é possível leiloar um jogador que já pertence a uma equipa.");
+    const alreadyInAuction = await tx.auction.findFirst({ where: { basePlayerId, status: "OPEN" }, select: { id: true } });
+    if (alreadyInAuction) throw new HttpError(409, "Este jogador já está num leilão aberto.");
     const window = await openWindow(tx);
     const minimum = minBid ?? await priceFor(player.overall, "sell");
     const auction = await tx.auction.create({
-      data: { windowId: window.id, basePlayerId, minBid: minimum, endsAt: new Date(Date.now() + 24 * 60 * 60 * 1000) },
+      data: { windowId: window.id, basePlayerId, minBid: minimum, endsAt: new Date(Date.now() + 60_000) },
       include: { basePlayer: { select: { shortName: true, overall: true } } },
     });
     await tx.transferRecord.create({ data: { teamId: team.id, type: "AUCTION", playerName: player.shortName, amount: 0, description: `Leilão criado · mínimo ${minimum} pts` } });
@@ -304,9 +382,19 @@ transfersRouter.post("/auctions/:id/bids", async (req, res) => {
   const team = await ownedTeam(req.user!.id);
 
   const bid = await prisma.$transaction(async (tx) => {
-    const auction = await tx.auction.findUnique({ where: { id: auctionId }, include: { bids: { orderBy: { amount: "desc" }, take: 1 }, basePlayer: { select: { shortName: true } } } });
-    if (!auction || auction.status !== "OPEN" || (auction.endsAt && auction.endsAt <= new Date())) throw new HttpError(409, "Este leilão já terminou.");
-    const latestBid = auction.bids[0]?.amount ?? 0;
+    const auction = await tx.auction.findUnique({ where: { id: auctionId }, include: { basePlayer: { select: { shortName: true } } } });
+    if (!auction || auction.status !== "OPEN" || !auction.endsAt || auction.endsAt <= new Date()) throw new HttpError(409, "Este leilão já terminou.");
+    const extendedEnd = new Date(Date.now() + 60_000);
+    const stillOpen = await tx.auction.updateMany({
+      where: { id: auctionId, status: "OPEN", endsAt: { gt: new Date() } },
+      data: { endsAt: extendedEnd },
+    });
+    if (stillOpen.count !== 1) throw new HttpError(409, "Este leilão já terminou.");
+    const latestBid = (await tx.bid.findFirst({
+      where: { auctionId },
+      orderBy: [{ amount: "desc" }, { createdAt: "asc" }],
+      select: { amount: true },
+    }))?.amount ?? 0;
     if (amount < auction.minBid || amount <= latestBid) throw new HttpError(400, `O lance tem de ser pelo menos ${Math.max(auction.minBid, latestBid + 1)} pontos.`);
     if (await getBalance(team.id, tx) < amount) throw new HttpError(400, "Saldo insuficiente para cobrir este lance.");
     const created = await tx.bid.create({ data: { auctionId, teamId: team.id, amount } });
@@ -317,45 +405,98 @@ transfersRouter.post("/auctions/:id/bids", async (req, res) => {
   res.status(201).json({ bid });
 });
 
-transfersRouter.post("/auctions/:id/settle", async (req, res) => {
-  const auctionId = Number(req.params.id);
-  if (!Number.isInteger(auctionId) || auctionId < 1) throw new HttpError(400, "Leilão inválido");
-
-  const result = await prisma.$transaction(async (tx) => {
-    const auction = await tx.auction.findUnique({
-      where: { id: auctionId },
-      include: { bids: { orderBy: [{ amount: "desc" }, { createdAt: "asc" }], take: 1 }, basePlayer: true },
+async function settleAuction(auctionId: number) {
+  return prisma.$transaction(async (tx) => {
+    const claimed = await tx.auction.updateMany({
+      where: { id: auctionId, status: "OPEN", endsAt: { lte: new Date() } },
+      data: { status: "CLOSED" },
     });
-    if (!auction || auction.status !== "OPEN") throw new HttpError(404, "Leilão aberto não encontrado.");
-    if (auction.endsAt && auction.endsAt > new Date()) throw new HttpError(400, "O leilão ainda está aberto.");
-    const winnerBid = auction.bids[0];
-    if (!winnerBid) {
+    if (claimed.count !== 1) return null;
+
+    const auction = await tx.auction.findUnique({ where: { id: auctionId }, include: { basePlayer: true } });
+    if (!auction) throw new HttpError(404, "Leilão não encontrado.");
+    const bids = await tx.bid.findMany({
+      where: { auctionId },
+      orderBy: [{ amount: "desc" }, { createdAt: "asc" }],
+    });
+    let winningBid: (typeof bids)[number] | null = null;
+    const checkedTeams = new Set<string>();
+    for (const bid of bids) {
+      if (checkedTeams.has(bid.teamId)) continue;
+      checkedTeams.add(bid.teamId);
+      if (await getBalance(bid.teamId, tx) >= bid.amount) {
+        winningBid = bid;
+        break;
+      }
+    }
+
+    if (!winningBid) {
       await tx.auction.update({ where: { id: auction.id }, data: { status: "NO_BIDS" } });
       return { status: "NO_BIDS" as const };
     }
 
-    const balance = await getBalance(winnerBid.teamId, tx);
-    if (balance < winnerBid.amount) throw new HttpError(409, "O vencedor já não tem saldo suficiente para liquidar o lance.");
+    const alreadyOwned = await tx.teamPlayer.findFirst({
+      where: { basePlayerId: auction.basePlayerId, status: "ACTIVE", team: { userId: { not: null } } },
+    });
+    if (alreadyOwned) {
+      await tx.auction.update({ where: { id: auction.id }, data: { status: "NO_BIDS" } });
+      return { status: "NO_BIDS" as const };
+    }
+
     await tx.teamPlayer.create({
       data: {
-        teamId: winnerBid.teamId,
+        teamId: winningBid.teamId,
         basePlayerId: auction.basePlayerId,
         overall: auction.basePlayer.overall,
         attrs: auction.basePlayer.attrs as Prisma.InputJsonValue,
         position: auction.basePlayer.positions[0] ?? "CM",
-        acquiredPrice: winnerBid.amount,
+        acquiredPrice: winningBid.amount,
       },
     });
     await tx.pointsLedger.create({
-      data: { teamId: winnerBid.teamId, type: "AUCTION", amount: -winnerBid.amount, description: `Leilão: ${auction.basePlayer.shortName}` },
+      data: { teamId: winningBid.teamId, type: "AUCTION", amount: -winningBid.amount, description: `Leilão: ${auction.basePlayer.shortName}` },
     });
-    await tx.transferRecord.create({ data: { teamId: winnerBid.teamId, type: "AUCTION", playerName: auction.basePlayer.shortName, amount: -winnerBid.amount, description: "Leilão ganho" } });
+    await tx.transferRecord.create({
+      data: { teamId: winningBid.teamId, type: "AUCTION", playerName: auction.basePlayer.shortName, amount: -winningBid.amount, description: "Leilão ganho" },
+    });
     await tx.auction.update({
       where: { id: auction.id },
-      data: { status: "CLOSED", winnerTeamId: winnerBid.teamId, winningBid: winnerBid.amount },
+      data: { status: "CLOSED", winnerTeamId: winningBid.teamId, winningBid: winningBid.amount },
     });
-    return { status: "CLOSED" as const, winnerTeamId: winnerBid.teamId, winningBid: winnerBid.amount };
+    return { status: "CLOSED" as const, winnerTeamId: winningBid.teamId, winningBid: winningBid.amount };
   });
+}
 
-  res.json(result);
+export async function settleExpiredAuctions() {
+  await prisma.auction.updateMany({
+    where: { status: "OPEN", endsAt: null },
+    data: { endsAt: new Date(Date.now() + 60_000) },
+  });
+  const expired = await prisma.auction.findMany({
+    where: { status: "OPEN", endsAt: { lte: new Date() } },
+    select: { id: true },
+    orderBy: { endsAt: "asc" },
+  });
+  for (const auction of expired) await settleAuction(auction.id);
+}
+
+export function startAuctionSettlementScheduler() {
+  if (auctionSettlementTimer) return;
+  const run = () => {
+    if (auctionSettlementRunning) return;
+    auctionSettlementRunning = true;
+    void settleExpiredAuctions()
+      .catch((error: unknown) => console.error("Falha ao liquidar leilões expirados:", error))
+      .finally(() => { auctionSettlementRunning = false; });
+  };
+  run();
+  auctionSettlementTimer = setInterval(run, auctionSettlementIntervalMs);
+  auctionSettlementTimer.unref();
+}
+
+transfersRouter.post("/auctions/:id/settle", async (req, res) => {
+  const auctionId = Number(req.params.id);
+  if (!Number.isInteger(auctionId) || auctionId < 1) throw new HttpError(400, "Leilão inválido");
+  const result = await settleAuction(auctionId);
+  res.json(result ?? { status: "ALREADY_SETTLED" });
 });

@@ -62,5 +62,12 @@ export type PlayerDetail = PlayerListItem & {
 };
 
 export type PlayersPage = { page: number; pages: number; total: number; players: PlayerListItem[] };
-export type TeamListPage = { page: number; pages: number; total: number; limit: number; teams: Team[] };
+export type TeamListPage = {
+  page: number;
+  pages: number;
+  total: number;
+  limit: number;
+  teams: Team[];
+  filters: { leagues: string[]; countries: string[] };
+};
 export type LedgerEntry = { id: number; type: string; amount: number; description: string | null; createdAt: string };

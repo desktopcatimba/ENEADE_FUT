@@ -18,12 +18,13 @@ type ApiGatewayResponse = {
 
 async function handle(request: NextRequest): Promise<Response> {
   const path = request.nextUrl.pathname.replace(/^\/api(?=\/|$)/, "") || "/";
+  const requestHeaders = Object.fromEntries(request.headers.entries());
   const event: Record<string, unknown> = {
     version: "2.0",
     routeKey: "$default",
     rawPath: path,
     rawQueryString: request.nextUrl.search.slice(1),
-    headers: Object.fromEntries(request.headers.entries()),
+    headers: requestHeaders,
     requestContext: {
       http: {
         method: request.method,
@@ -37,7 +38,12 @@ async function handle(request: NextRequest): Promise<Response> {
   };
 
   if (request.method !== "GET" && request.method !== "HEAD") {
-    event.body = await request.text();
+    const body = await request.text();
+    event.body = body;
+    if (body) {
+      requestHeaders["content-type"] ??= "application/json";
+      requestHeaders["content-length"] = String(Buffer.byteLength(body));
+    }
   }
 
   const result = await apiHandler(event, {}) as ApiGatewayResponse;

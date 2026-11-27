@@ -5,7 +5,7 @@ import { PlayerCard } from "@/components/PlayerCard";
 import { useFetch } from "@/lib/useFetch";
 import type { PlayersPage } from "@/lib/types";
 
-const POSITIONS = ["GK", "CB", "LB", "RB", "CDM", "CM", "CAM", "LM", "RM", "LW", "RW", "CF", "ST"];
+const POSITIONS = ["GK", "CB", "LB", "RB", "LWB", "RWB", "CDM", "CM", "CAM", "LM", "RM", "LW", "RW", "CF", "ST"];
 
 export default function PlayersPage() {
   const [q, setQ] = useState("");
@@ -40,7 +40,7 @@ export default function PlayersPage() {
     <div className="grid gap-6">
       <h1 className="font-display text-4xl font-bold text-turf-dark">Jogadores</h1>
 
-      <div className="grid gap-3 rounded-lg border border-line bg-paper p-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-3 rounded-lg border border-line  p-4 sm:grid-cols-2 lg:grid-cols-4">
         <input className="input lg:col-span-2" placeholder="Pesquisar por nome" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Pesquisar por nome" />
         <select className="input" value={position} onChange={(e) => reset(setPosition)(e.target.value)} aria-label="Posição">
           <option value="">Todas as posições</option>

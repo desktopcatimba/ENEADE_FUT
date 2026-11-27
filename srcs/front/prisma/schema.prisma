@@ -181,6 +181,7 @@ model TeamPlayer {
   loanUntil           DateTime?
   overall             Int          // overall atual (muda com evolução)
   attrs               Json         // atributos atuais
+  faceStats           Json         @default("{}")
   upgradesThisSeason  Json         @default("{}") // { "attackingFinishing": 2, ... } máx 5 cada
   position            String       // posição atual (trocar custa 50 pts)
   acquiredPrice       Int          @default(0)

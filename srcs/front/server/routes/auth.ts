@@ -17,7 +17,9 @@ const registerSchema = z.object({
   name: z.string().trim().min(2).max(80),
   email: z.email().transform((s) => s.toLowerCase()),
   password: z.string().min(8, "A senha precisa de pelo menos 8 caracteres").max(100),
-  birthDate: z.coerce.date().refine((d) => d < new Date(), "Data de nascimento inválida"),
+  birthDate: z.iso.date()
+    .transform((value) => new Date(`${value}T00:00:00.000Z`))
+    .refine((date) => date < new Date(), "Data de nascimento inválida"),
   phone: z.string().trim().regex(/^\+?[0-9 ()-]{6,20}$/, "Número de telefone inválido"),
 });
 

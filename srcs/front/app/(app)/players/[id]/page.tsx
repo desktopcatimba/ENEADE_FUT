@@ -63,22 +63,22 @@ export default function PlayerPage() {
           </dl>
         </div>
 
-        <div className="grid gap-4 rounded-lg border border-line bg-paper p-4 lg:grid-cols-[1fr_14rem]">
+        <div className="grid gap-4 rounded-lg border border-line text-green-600 lg:grid-cols-[1fr_14rem]">
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <RadarChart data={radar}>
-                <PolarGrid stroke="#d3dad6" />
-                <PolarAngleAxis dataKey="label" tick={{ fontSize: 12, fill: "#14211f" }} />
+                <PolarGrid stroke="#00fa92" />
+                <PolarAngleAxis dataKey="label" tick={{ fontSize: 12, fill: "#0ab99f" }} />
                 <Radar dataKey="value" stroke="#1e6b4b" fill="#1e6b4b" fillOpacity={0.35} />
               </RadarChart>
             </ResponsiveContainer>
           </div>
           <div>
-            <h2 className="mb-2 font-display text-xl font-bold">Melhores posições</h2>
-            <ul className="grid gap-1 text-sm">
+            <h2 className="mb-2 font-display text-xl text-green-600 font-bold">Melhores posições</h2>
+            <ul className="grid gap-1 text-sm text-green-600">
               {bestPositions.map(([pos, v]) => (
-                <li key={pos} className="flex justify-between border-b border-line pb-1 last:border-0">
-                  <span>{pos.toUpperCase()}</span><span className="font-semibold">{v}</span>
+                <li key={pos} className="flex justify-between border-b border-line pb-1 last:border-0 text-green-600">
+                  <span>{pos.toUpperCase()}</span><span className="font-semibold text-green-600">{v}</span>
                 </li>
               ))}
             </ul>
@@ -88,7 +88,7 @@ export default function PlayerPage() {
 
       <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         {groups.map((g) => (
-          <div key={g} className="rounded-lg border border-line bg-paper p-4">
+          <div key={g} className="rounded-lg border border-line  p-4">
             <h2 className="mb-3 font-display text-xl font-bold">{GROUPS[g].title}</h2>
             <ul className="grid gap-2">
               {Object.entries(GROUPS[g].attrs).map(([key, label]) => {
